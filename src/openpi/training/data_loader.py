@@ -7,7 +7,6 @@ from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 import numpy as np
 import torch
 
@@ -17,6 +16,20 @@ from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
+
+
+def _get_lerobot_dataset_module():
+    """Import LeRobot's dataset module only when a data loader is actually created.
+
+    Policy serving imports checkpoint utilities, which import this module for
+    type signatures. Serving does not need LeRobot datasets, so keep this lazy
+    and tolerate both old and new LeRobot package layouts.
+    """
+    try:
+        import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+    except ModuleNotFoundError:
+        import lerobot.datasets.lerobot_dataset as lerobot_dataset
+    return lerobot_dataset
 
 
 class Dataset(Protocol[T_co]):
@@ -137,6 +150,7 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
+    lerobot_dataset = _get_lerobot_dataset_module()
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,

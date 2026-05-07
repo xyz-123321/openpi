@@ -44,6 +44,25 @@ def make_attn_mask(input_mask, mask_ar):
     return jnp.logical_and(attn_mask, valid_mask)
 
 
+def _rtc_prefix_weights(start, end, total):
+    end = jnp.minimum(jnp.maximum(end, 0), total)
+    start = jnp.minimum(jnp.minimum(jnp.maximum(start, 0), end), total)
+    idx = jnp.arange(total)
+    span = jnp.maximum(end - start, 1)
+    linear = 1.0 - (idx - start + 1) / (span + 1)
+    exp_weights = linear * jnp.expm1(linear) / (jnp.e - 1)
+    return jnp.where(idx < start, 1.0, jnp.where(idx < end, exp_weights, 0.0))
+
+
+def _rtc_guidance_weight(time, max_guidance_weight):
+    tau = 1.0 - time
+    squared_one_minus_tau = (1.0 - tau) ** 2
+    inv_r2 = (squared_one_minus_tau + tau**2) / squared_one_minus_tau
+    c = jnp.nan_to_num((1.0 - tau) / tau, posinf=max_guidance_weight)
+    guidance_weight = jnp.nan_to_num(c * inv_r2, posinf=max_guidance_weight)
+    return jnp.minimum(guidance_weight, max_guidance_weight)
+
+
 @at.typecheck
 def posemb_sincos(
     pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
@@ -221,6 +240,11 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        rtc_prev_chunk_left_over: at.Float[at.Array, "b ah ad"] | None = None,
+        rtc_prev_chunk_left_over_length: at.Int[at.Array, ""] | None = None,
+        rtc_inference_delay: at.Int[at.Array, ""] | None = None,
+        rtc_execution_horizon: at.Int[at.Array, ""] = 10,
+        rtc_max_guidance_weight: at.Float[at.Array, ""] = 1.0,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -236,8 +260,17 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
-        def step(carry):
-            x_t, time = carry
+        use_rtc = rtc_prev_chunk_left_over is not None
+        if use_rtc:
+            rtc_prev_chunk_left_over = jnp.asarray(rtc_prev_chunk_left_over)
+            rtc_prev_chunk_left_over_length = (
+                self.action_horizon
+                if rtc_prev_chunk_left_over_length is None
+                else rtc_prev_chunk_left_over_length
+            )
+            rtc_inference_delay = 0 if rtc_inference_delay is None else rtc_inference_delay
+
+        def denoise_actions(x_t, time):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
                 observation, x_t, jnp.broadcast_to(time, batch_size)
             )
@@ -266,7 +299,23 @@ class Pi0(_model.BaseModel):
                 adarms_cond=[None, adarms_cond],
             )
             assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+        def step(carry):
+            x_t, time = carry
+            if use_rtc:
+                v_t = denoise_actions(x_t, time)
+                x0_pred = x_t - time * v_t
+                valid_horizon = jnp.minimum(rtc_execution_horizon, rtc_prev_chunk_left_over_length)
+                weights = _rtc_prefix_weights(
+                    rtc_inference_delay,
+                    valid_horizon,
+                    self.action_horizon,
+                )[None, :, None].astype(x_t.dtype)
+                correction = (rtc_prev_chunk_left_over - x0_pred) * weights
+                v_t = v_t - _rtc_guidance_weight(time, rtc_max_guidance_weight).astype(x_t.dtype) * correction
+            else:
+                v_t = denoise_actions(x_t, time)
 
             return x_t + dt * v_t, time + dt
 

@@ -21,6 +21,24 @@ from openpi.shared import nnx_utils
 BasePolicy: TypeAlias = _base_policy.BasePolicy
 
 
+def _pad_or_trim_rtc_actions(actions: np.ndarray, action_horizon: int, action_dim: int) -> np.ndarray:
+    actions = np.asarray(actions, dtype=np.float32)
+    if actions.ndim == 2:
+        actions = actions[None, ...]
+    if actions.ndim != 3:
+        raise ValueError(f"Expected RTC actions with 2 or 3 dimensions, got shape {actions.shape}")
+
+    padded = np.zeros((actions.shape[0], action_horizon, action_dim), dtype=np.float32)
+    steps = min(actions.shape[1], action_horizon)
+    dims = min(actions.shape[2], action_dim)
+    padded[:, :steps, :dims] = actions[:, :steps, :dims]
+    return padded
+
+
+def _copy_tree(tree: dict) -> dict:
+    return jax.tree.map(lambda x: x, tree)
+
+
 class Policy(BasePolicy):
     def __init__(
         self,
@@ -66,9 +84,30 @@ class Policy(BasePolicy):
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+        rtc_prev_chunk_left_over = obs.get("rtc/prev_chunk_left_over")
+        rtc_prev_chunk_left_over_actions = obs.get("rtc/prev_chunk_left_over_actions")
+        rtc_prev_chunk_left_over_length = obs.get("rtc/prev_chunk_left_over_length")
+        rtc_inference_delay = obs.get("rtc/inference_delay")
+        rtc_execution_horizon = obs.get("rtc/execution_horizon")
+        rtc_max_guidance_weight = obs.get("rtc/max_guidance_weight")
+
         # Make a copy since transformations may modify the inputs in place.
-        inputs = jax.tree.map(lambda x: x, obs)
+        inputs = _copy_tree(obs)
         inputs = self._input_transform(inputs)
+
+        rtc_model_actions = rtc_prev_chunk_left_over
+        if rtc_prev_chunk_left_over_actions is not None:
+            # SO101 is trained with DeltaActions, so raw model actions are relative
+            # to the *current* observation state. Convert the previous absolute
+            # robot-space targets through the normal input transform so the RTC
+            # prefix is expressed in the current model coordinate frame.
+            rtc_inputs = _copy_tree(obs)
+            rtc_inputs["actions"] = np.array(rtc_prev_chunk_left_over_actions, dtype=np.float32, copy=True)
+            rtc_inputs = self._input_transform(rtc_inputs)
+            rtc_model_actions = rtc_inputs["actions"]
+            if rtc_prev_chunk_left_over_length is None:
+                rtc_prev_chunk_left_over_length = len(np.asarray(rtc_prev_chunk_left_over_actions))
+
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
             inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
@@ -87,6 +126,29 @@ class Policy(BasePolicy):
                 noise = noise[None, ...]  # Make it (1, action_horizon, action_dim)
             sample_kwargs["noise"] = noise
 
+        if rtc_model_actions is not None:
+            if self._is_pytorch_model:
+                raise NotImplementedError("RTC websocket kwargs are only wired for JAX OpenPI policies.")
+            sample_kwargs["rtc_prev_chunk_left_over"] = jnp.asarray(
+                _pad_or_trim_rtc_actions(
+                    rtc_model_actions,
+                    self._model.action_horizon,
+                    self._model.action_dim,
+                )
+            )
+            sample_kwargs["rtc_prev_chunk_left_over_length"] = jnp.asarray(
+                0 if rtc_prev_chunk_left_over_length is None else rtc_prev_chunk_left_over_length,
+                dtype=jnp.int32,
+            )
+            sample_kwargs["rtc_inference_delay"] = jnp.asarray(
+                0 if rtc_inference_delay is None else rtc_inference_delay,
+                dtype=jnp.int32,
+            )
+            if rtc_execution_horizon is not None:
+                sample_kwargs["rtc_execution_horizon"] = jnp.asarray(rtc_execution_horizon, dtype=jnp.int32)
+            if rtc_max_guidance_weight is not None:
+                sample_kwargs["rtc_max_guidance_weight"] = jnp.asarray(rtc_max_guidance_weight, dtype=jnp.float32)
+
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
         outputs = {
@@ -99,7 +161,9 @@ class Policy(BasePolicy):
         else:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
 
+        raw_actions = outputs["actions"].copy()
         outputs = self._output_transform(outputs)
+        outputs["raw_actions"] = raw_actions
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
